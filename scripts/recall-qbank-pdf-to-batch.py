@@ -5,6 +5,10 @@ one file) into a recall import batch — no Claude credits.
     # 1. Parse the PDF; writes <out.json> and figure PNGs next to it.
     venv/bin/python scripts/recall-qbank-pdf-to-batch.py parse <pdf> <out.json>
 
+    # Subject-wise edition (subject from the running page header, subspecialty
+    # as the topic) goes in as its own practice mode:
+    venv/bin/python scripts/recall-qbank-pdf-to-batch.py parse <pdf> <out.json> --source-type=recall_subjectwise
+
     # 2. Push to a backend as a new recall batch.
     BACKEND_URL=http://localhost:3000 ADMIN_TOKEN=... \
       venv/bin/python scripts/recall-qbank-pdf-to-batch.py push <out.json> "<title>" [--dry-run]
@@ -66,6 +70,11 @@ SECTION_BREAK = re.compile(r"^(Questions \d+ to \d+|Answer key\b|Image-based que
 SKIPPED_LINE = re.compile(r"^(IMAGE-BASED QUESTION\b|Image source:|Figure for Question \d+)")
 NUMBERED_CAPTION = re.compile(r"^Figure \d+[a-z]?\.")
 PAGE_NUMBER = re.compile(r"^Page \d+( of \d+)?$")
+# Subject-wise edition: the running header names the page's subject.
+SUBJECT_HEADER = re.compile(r"^AMC CAT 1 Recall QBank \d{4} · (.+)$")
+RECALL_SOURCE = re.compile(r"^Recall source: .+")
+# The subject-wise PDF has three monthly answer keys pasted into explanations.
+STRAY_ANSWER_KEY = re.compile(r"\s*Answer key(?:\s+Q\d+:\s*[A-E])+")
 SUPERSCRIPT = str.maketrans("0123456789+-−()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁽⁾ⁿ")
 MIN_FIGURE_AREA = 3000  # pt²; smaller images are page logos
 PAGE_MARGIN = 50  # pt from the top/bottom edge where running headers and footers sit
@@ -111,6 +120,10 @@ def read_items(doc) -> list:
     items = []
     for page_number, y, x, kind, value in sorted(raw, key=lambda r: (r[0], round(r[1]), r[2])):
         is_margin = (page_number, value) in margin_lines
+        subject_header = kind == "text" and is_margin and SUBJECT_HEADER.match(value)
+        if subject_header:
+            items.append((page_number, y, "subject", subject_header.group(1)))
+            continue
         if kind == "text" and is_margin and (value in repeated or PAGE_NUMBER.match(value)):
             continue
         items.append((page_number, y, kind, value))
@@ -207,7 +220,9 @@ def parse_block(number: int, rest: str, header_before: str, block: list) -> dict
         0,
     )
     tail = tail[body_start:]
-    section_at = next((i for i, t in enumerate(tail) if SECTION_BREAK.match(t)), len(tail))
+    section_at = next((i for i, t in enumerate(tail) if SECTION_BREAK.match(t) or RECALL_SOURCE.match(t)), len(tail))
+    # Lines after "Recall source:" are the next subspecialty's heading.
+    recall_source = tail[section_at] if section_at < len(tail) and RECALL_SOURCE.match(tail[section_at]) else ""
     reference_at = next((i for i, t in enumerate(tail[:section_at]) if t == "Reference" or t.startswith("Reference:")), section_at)
     reference_lines = tail[reference_at:section_at]
     body = tail[:reference_at]
@@ -263,7 +278,7 @@ def parse_block(number: int, rest: str, header_before: str, block: list) -> dict
     return {
         "question_number": number,
         "question_text": stem,
-        "explanation": "\n\n".join(t for t in (correct_explanation, key_point, reference) if t),
+        "explanation": "\n\n".join(t for t in (correct_explanation, key_point, reference, recall_source) if t),
         "difficulty": difficulty,
         "source_type": "recall",
         "question_type": "single_choice",
@@ -308,11 +323,12 @@ def read_answer_key(items: list) -> dict:
     return key
 
 
-def parse(pdf_path: str, out_path: str):
+def parse(pdf_path: str, out_path: str, source_type: str = "recall"):
     doc = fitz.open(pdf_path)
     items = read_items(doc)
     starts = [i for i, (_, _, kind, value) in enumerate(items) if kind == "text" and QUESTION_START.match(value)]
 
+    page_subjects = {page: value for page, _, kind, value in items if kind == "subject"}
     questions, problems, seen_blocks = [], [], {}
     for n, start in enumerate(starts):
         end = starts[n + 1] if n + 1 < len(starts) else len(items)
@@ -336,7 +352,16 @@ def parse(pdf_path: str, out_path: str):
             continue
         seen_blocks[number] = block_text
         try:
-            questions.append(parse_block(number, rest, header_before, block))
+            question = parse_block(number, rest, header_before, block)
+            question["source_type"] = source_type
+            question["explanation"] = STRAY_ANSWER_KEY.sub("", question["explanation"])
+            for option in question["options"]:
+                if option["explanation"]:
+                    option["explanation"] = STRAY_ANSWER_KEY.sub("", option["explanation"])
+            if page in page_subjects:
+                question["topic"] = question["_label"]
+                question["subject"] = page_subjects[page]
+            questions.append(question)
         except Exception as e:  # noqa: BLE001 — collect every problem in one pass
             problems.append(f"Q{number} (page {page}): {e}")
     if problems:
@@ -346,6 +371,9 @@ def parse(pdf_path: str, out_path: str):
     if numbers != list(range(1, len(numbers) + 1)):
         sys.exit(f"question numbers are not 1..N in order: {numbers}")
     answer_key = read_answer_key(items)
+    # A stray "Q210: B" line in an explanation is not an answer key.
+    if len(answer_key) < len(questions) / 2:
+        answer_key = {}
     if answer_key:
         mismatched = [
             q["question_number"] for q in questions
@@ -425,8 +453,9 @@ async def push(questions_path: str, title: str, is_dry_run: bool):
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    source_type = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--source-type=")), "recall")
     if len(args) == 3 and args[0] == "parse":
-        parse(args[1], args[2])
+        parse(args[1], args[2], source_type)
     elif len(args) == 3 and args[0] == "push":
         asyncio.run(push(args[1], args[2], "--dry-run" in sys.argv))
     else:
